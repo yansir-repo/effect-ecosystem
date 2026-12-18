@@ -1,11 +1,11 @@
 use crate::findings::{Finding, Registry};
-use crate::util::{default_test_globs, to_posix};
+use crate::util::{to_posix, Scope};
 use crate::package::workspace::{self, WorkspaceContext};
 use serde_json::{Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const MANIFEST_NAME: &str = ".effect-skill.json";
+pub const MANIFEST_NAME: &str = manifest_name!();
 const MANIFEST_SCHEMA: &str = include_str!("../../../validator/manifest.schema.json");
 
 #[derive(Debug, Clone)]
@@ -116,7 +116,7 @@ pub fn load(root: &Path, strict: bool, manifest_path: Option<&str>, registry: &R
     }
     let workspace = workspace::discover(root);
     let mut warnings = Vec::new();
-    let manifest = normalize(root, &raw, workspace, &mut warnings);
+    let manifest = normalize(root, &raw, workspace, &registry.scope, &mut warnings);
     let findings = if strict && manifest.packages.iter().all(|p| p.shape.is_empty()) {
         vec![registry.finding("EFF903", &relative, 1, "", None, None)]
     } else {
@@ -198,7 +198,7 @@ fn owned(value: Option<&Value>, key: &str) -> Vec<OwnedPattern> {
         .collect()
 }
 
-fn normalize(root: &Path, raw: &Value, workspace: WorkspaceContext, warnings: &mut Vec<String>) -> Manifest {
+fn normalize(root: &Path, raw: &Value, workspace: WorkspaceContext, scope: &Scope, warnings: &mut Vec<String>) -> Manifest {
     let mut package = |pkg: &Value| {
         let path = to_posix(pkg.get("path").and_then(Value::as_str).unwrap_or("."));
         let path = path.strip_suffix('/').unwrap_or(&path);
@@ -251,7 +251,7 @@ fn normalize(root: &Path, raw: &Value, workspace: WorkspaceContext, warnings: &m
             .collect(),
         generated_globs: path_items(raw.get("generatedPaths")).iter().filter_map(|i| i.get("glob").and_then(Value::as_str).map(String::from)).collect(),
         host_tooling_paths: path_items(raw.get("hostTooling")).iter().filter_map(|i| i.get("path").and_then(Value::as_str).map(String::from)).collect(),
-        test_globs: raw.get("testGlobs").map(|v| strings(Some(v))).unwrap_or_else(default_test_globs),
+        test_globs: raw.get("testGlobs").map(|v| strings(Some(v))).unwrap_or_else(|| scope.default_test_globs()),
         workspace,
         ai_provider_transport_paths: paths("aiProviderTransports"),
         native_dependency_boundaries: path_items(raw.get("nativeDependencyBoundaries"))
@@ -268,6 +268,27 @@ fn normalize(root: &Path, raw: &Value, workspace: WorkspaceContext, warnings: &m
     }
 }
 
+/// The files a selector can grant anything to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectorScope {
+    /// The scanned source files (after hostTooling exclusion): the input of every rule stage.
+    Scanned,
+    /// Source discovery before hostTooling exclusion: what hostTooling itself removes.
+    Discovered,
+    /// Every file a finding can be anchored to: the scanned source files plus the package-level
+    /// anchors (`Manifest::anchor_files`). An `allowedAdapters` entry exempts findings by file, and
+    /// package rules (EFF303, EFF906, ...) report on `package.json` / the manifest, not on source.
+    Anchored,
+}
+
+/// A manifest path/glob selector that grants an exemption, ownership or reclassification.
+pub struct PathSelector<'a> {
+    /// Manifest key of the entry (`allowedAdapters`, ...).
+    pub entry: &'static str,
+    pub pattern: &'a str,
+    pub scope: SelectorScope,
+}
+
 impl Manifest {
     /// The package that owns `relative_file`: the longest matching package path.
     pub fn package_for_file(&self, relative_file: &str) -> Option<&Package> {
@@ -275,5 +296,43 @@ impl Manifest {
         let mut sorted: Vec<&Package> = self.packages.iter().collect();
         sorted.sort_by_key(|p| std::cmp::Reverse(p.path.len()));
         sorted.into_iter().find(|p| p.path == "." || normalized == p.path || normalized.starts_with(&format!("{}/", p.path)))
+    }
+
+    /// Every selector validated against the tree: one that matches no file of its scope grants nothing
+    /// today and silently grants it to whatever file lands there later, so it is a stale declaration
+    /// (EFF900). Selectors that are deliberately not validated here:
+    /// - `executableEdges[].path`: an edge is a verified contract; a path that is not a scanned source
+    ///   file already fails as EFF401 at that path (one fact, one finding).
+    /// - `generatedPaths[].glob`: generated output is legitimately absent before codegen/build and is
+    ///   usually gitignored (never discovered), and the glob also covers files outside source discovery
+    ///   (`.d.ts`, compiler-reported files); matching nothing is not evidence of staleness.
+    /// - `testGlobs`: a naming convention for files as they are added (the default list itself holds
+    ///   globs that match nothing in most trees), not a declaration about existing files.
+    /// - `packages[].path`, `wranglerPath`: not file selectors; a missing package has no `package.json`
+    ///   and fails every shape requirement, a missing wrangler config fails as EFF905.
+    /// - `nativeDependencyBoundaries`: dependency selectors, validated in `package::rules`.
+    pub fn path_selectors(&self) -> Vec<PathSelector<'_>> {
+        let scanned = SelectorScope::Scanned;
+        let mut out: Vec<PathSelector<'_>> = Vec::new();
+        out.extend(self.allowed_adapters.iter().map(|a| PathSelector { entry: "allowedAdapters", pattern: &a.path, scope: SelectorScope::Anchored }));
+        out.extend(self.ai_provider_transport_paths.iter().map(|p| PathSelector { entry: "aiProviderTransports", pattern: p, scope: scanned }));
+        out.extend(self.host_tooling_paths.iter().map(|p| PathSelector { entry: "hostTooling", pattern: p, scope: SelectorScope::Discovered }));
+        out
+    }
+
+    /// The non-source files package-level findings are reported on: the manifest, every declared
+    /// package's `package.json`, and every declared wrangler config.
+    pub fn anchor_files<'a>(&'a self, manifest_file: &'a str) -> impl Iterator<Item = &'a str> {
+        std::iter::once(manifest_file)
+            .chain(self.packages.iter().map(|p| p.relative_package_json.as_str()))
+            .chain(self.packages.iter().filter_map(|p| p.wrangler_path.as_deref()))
+            .chain(self.wrangler_path.as_deref())
+    }
+
+    /// The one ownership relation between a package and a manifest path: `pkg` owns `relative_path`
+    /// iff it is the longest matching package (`package_for_file`). A parent package (including `.`)
+    /// never owns a path inside a nested package.
+    pub fn owns(&self, pkg: &Package, relative_path: &str) -> bool {
+        self.package_for_file(relative_path).is_some_and(|owner| owner.path == pkg.path)
     }
 }

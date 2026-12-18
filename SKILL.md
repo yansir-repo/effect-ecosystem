@@ -33,14 +33,18 @@ compatibility guess.
    Effect failure; it is not a mandatory opening step:
 
    ```bash
-   <skill-root>/runtime/effect-scan <repo> --strict --output gate-json --evidence <dir>
+   <skill-root>/runtime/effect-scan <repo> --strict --output agent --evidence <dir>
    ```
 
-3. Record `<dir>/gate-summary.json` as the Effect mechanical compliance gate.
-   Keep `<dir>/scan-result.json` as an artifact path instead of pasting raw JSON
-   into task evidence.
+3. Work the printed next actions in order: scope (when no manifest) first,
+   then each rule group; `help` is the rewrite, examples are `file:line:column`.
+   The printout is bounded; the complete list is `<dir>/scan-result.json`.
+   Record `<dir>/gate-summary.json` as the Effect mechanical compliance gate
+   and keep both as artifact paths instead of pasting JSON into task evidence.
 4. Treat error findings as mechanical blockers. Warning findings are report-only.
-   Fix blockers or add an owned, reasoned suppression.
+   Fix blockers or add an owned, reasoned suppression. A repository migrating
+   in steps gates with `--baseline <file>` (recorded with `--write-baseline`):
+   only findings the baseline does not record block; never re-record to pass.
 5. Treat signals as review prompts, not verdicts.
 6. Load only the exact `path §heading` entries in
    `effect.requiredReferences`. They derive solely from findings and emitted
@@ -74,12 +78,13 @@ For this skill repository:
 make verify
 ```
 
-`make install` installs the native scanner as an immutable
-`$(INSTALL_ROOT)/<buildId>/effect-scan` (default `~/.local/lib/effect-scan`) and
-points `$(PREFIX)/bin/effect-scan` at it. Do not run it during development
-unless installing the scanner locally. `make skill` assembles this skill (`dist/skill/`)
-with `runtime/effect-scan` and the per-platform binaries. The npm package
-`@yansircc/effect-scan` is retired: use `make install` or that skill directory.
+The generator installs nothing. `make skill` assembles a host-only skill for
+development; `make skill-release` fetches CI's all-platform skill for exactly
+HEAD, which is what sm publishes, and
+`effect-scan` on PATH is the launcher sm manages for a consumer's
+`executablesTarget`, resolving to the published skill. A local, unpublished
+build runs as `dist/skill/runtime/effect-scan`. The npm package
+`@yansircc/effect-scan` is retired: use the skill directory.
 
 The Effect v4 / TypeScript 7 acceptance and repository-owned deterministic
 performance gate are part of default `make verify`. They are also available

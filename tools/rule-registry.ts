@@ -16,7 +16,17 @@ export function readRegistry(path = RULES_PATH) {
 
 export function validateRegistry(registry) {
   const errors = []
-  if (registry.schemaVersion !== 3) errors.push("schemaVersion must be 3")
+  if (registry.schemaVersion !== 4) errors.push("schemaVersion must be 4")
+  // `scope` is read by the scanner, which validates its shape at load (exit 2); here only its presence.
+  if (registry.scope === null || typeof registry.scope !== "object" || Array.isArray(registry.scope)) errors.push("scope must be an object")
+  if ("defaults" in registry) errors.push("defaults is retired: the scanner's source scope is `scope`")
+  if (!Array.isArray(registry.baseline?.excludedFamilies)) errors.push("baseline.excludedFamilies must be an array of rule families")
+  // actionOrder orders every rule family exactly once (the scanner rejects the contract otherwise).
+  const families = new Set((registry.rules ?? []).map((rule) => rule.family))
+  const order = registry.actionOrder
+  if (!Array.isArray(order) || new Set(order).size !== order.length || order.length !== families.size || order.some((family) => !families.has(family))) {
+    errors.push(`actionOrder must list each rule family exactly once: ${[...families].sort().join(", ")}`)
+  }
   if (!Array.isArray(registry.rules)) errors.push("rules must be an array")
   if (!Array.isArray(registry.retiredRuleIds)) errors.push("retiredRuleIds must be an array")
   const ids = new Set()
@@ -36,6 +46,13 @@ export function validateRegistry(registry) {
     if (!Array.isArray(rule.references)) errors.push(`${rule.id}.references must be an array`)
     if (!Array.isArray(rule.facts) || rule.facts.length === 0) errors.push(`${rule.id}.facts is required`)
     if (!rule.scanner || !["source-import", "source-ast", "projection"].includes(rule.scanner.kind)) errors.push(`${rule.id}.scanner.kind is invalid`)
+    if (rule.help !== undefined) {
+      const { before, after, in: context, ...rest } = rule.help ?? {}
+      if (typeof before !== "string" || !before.trim() || typeof after !== "string" || !after.trim() || Object.keys(rest).length > 0) {
+        errors.push(`${rule.id}.help must be { before, after, in? } with non-empty strings`)
+      }
+      if (context !== undefined && !Object.prototype.hasOwnProperty.call(registry.contexts ?? {}, context)) errors.push(`${rule.id}.help.in names no declared context`)
+    }
     if (rule.coverage !== undefined) {
       const { proves, blindSpots, ...rest } = rule.coverage ?? {}
       if (typeof proves !== "string" || proves.trim() === "") errors.push(`${rule.id}.coverage.proves is required`)
@@ -50,6 +67,12 @@ export function validateRegistry(registry) {
         if (!Array.isArray(names) || names.length === 0 || names.some((name) => typeof name !== "string" || !name.trim()) || new Set(names).size !== names.length) errors.push(`${rule.id}.scanner.${key} must contain unique constructor names`)
       }
       if (rule.scanner?.testFixtures?.some((name) => !rule.scanner?.constructors?.includes(name))) errors.push(`${rule.id}.scanner.testFixtures must be a subset of constructors`)
+    }
+    if (rule.id === "EFF200") {
+      for (const key of ["testFrameworks", "testDefinitions"]) {
+        const names = rule.scanner?.[key]
+        if (!Array.isArray(names) || names.length === 0 || names.some((name) => typeof name !== "string" || !name.trim()) || new Set(names).size !== names.length) errors.push(`${rule.id}.scanner.${key} must be a non-empty list of unique strings`)
+      }
     }
     if (rule.scanner?.kind === "source-ast" && !SOURCE_AST_SELECTORS.includes(rule.scanner.selector)) errors.push(`${rule.id}.scanner.selector is invalid`)
     if (rule.scanner?.kind === "source-import") {

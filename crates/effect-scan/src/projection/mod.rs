@@ -5,6 +5,7 @@
 //! info); it never recomputes a rule verdict or a resolver fact. Outputs are byte-compatible with
 //! the TypeScript scanner (`stable_json` + SHA-256), apart from the build-provenance fields
 //! (`scanner.*`) that identify the artifact, and the documented v4 detection fixes in `signals`.
+pub mod agent;
 pub mod build_info;
 pub mod cli;
 mod collate;
@@ -25,9 +26,6 @@ use crate::package::workspace;
 use crate::scan::ScanContext;
 use serde_json::{json, Map, Value};
 use toolchain::{CompilerMeta, ToolchainMeta};
-
-/// This stage implements no rule: it only projects.
-pub const RULES: &[&str] = &[];
 
 /// Optional inputs other stages leave in `extras`; the projection consumes them (they are not output).
 const COMPILER_META_KEY: &str = "compilerMeta";
@@ -83,7 +81,8 @@ fn project(
     extras.insert("signals".into(), Value::Array(signals.clone()));
     extras.insert("profile".into(), profile.clone());
     let summary = crate::scan::summarize(findings);
-    let gate_input = evidence::GateInput { findings, summary: &summary, profile: &profile, signals: &signals, manifest, strict: options.strict, unproven_facts };
+    let baseline = extras.get("baseline").cloned();
+    let gate_input = evidence::GateInput { findings, summary: &summary, profile: &profile, signals: &signals, manifest, strict: options.strict, unproven_facts, baseline: baseline.as_ref() };
     let raw = cli::raw_document(findings, &summary, warnings, extras);
     if let Some(dir) = &options.evidence_dir {
         let artifacts = json!({ "rawJson": "scan-result.json", "evidence": "scan-evidence.json" });

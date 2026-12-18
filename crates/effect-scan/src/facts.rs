@@ -82,6 +82,16 @@ impl RunnerRef {
     }
 }
 
+/// The root a called reference resolves to: the first exported name of its `ExportRef`
+/// (`it.effect(...)`, `V.describe.each(...)(...)`, `const test = it.extend(...); test(...)` are all
+/// `it` / `describe` of their module), or an unbound global identifier (`describe(...)` under test
+/// framework globals). Locally bound non-import names are neither.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CallHead {
+    Export { module: String, name: String },
+    Global(String),
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ModuleFacts {
     pub runner_refs: Vec<RunnerRef>,
@@ -93,6 +103,8 @@ pub struct ModuleFacts {
     pub effect_namespace_imports: Vec<u32>,
     /// CommonJS `require()` calls and module-scope dynamic `import()` offsets.
     pub dynamic_loads: Vec<u32>,
+    /// What every call's callee is rooted in (`CallHead`), import form independent.
+    pub call_heads: HashSet<CallHead>,
     /// Re-export forwarding of this module (see `exports`).
     pub exports: crate::exports::ExportTable,
 }
@@ -130,9 +142,9 @@ impl Contract {
     /// Whether `export * from "<module>"` forwards `<name>` as a runner surface of the contract: the
     /// only star re-exports the linker is allowed to resolve.
     pub fn is_runner_surface(&self, module: &str, name: &str) -> bool {
-        (module == "effect" && matches!(name, "Effect" | "ManagedRuntime"))
-            || module == "effect/Effect"
-            || self.runtimes.iter().any(|runtime| (runtime_package(module, runtime) && name == runtime) || (runtime_submodule(module, runtime) && name == "runMain"))
+        let export = ExportRef::new(module, &[name]);
+        let first = export.path.first().map(String::as_str);
+        (export.module == "effect" && matches!(first, Some("Effect" | "ManagedRuntime"))) || self.runtimes.iter().any(|runtime| names_runtime(&export, runtime))
     }
 
     pub fn with_platform_constructors(mut self, names: impl IntoIterator<Item = String>) -> Self {
@@ -146,10 +158,19 @@ impl Contract {
 pub fn build_resolver<'s>(program: &Program, scoping: &'s Scoping, link: Option<Link<'s>>) -> Resolver<'s> {
     let mut pre = Prepass { imports: HashMap::new(), link: link.as_ref() };
     pre.visit_program(program);
-    let mut resolver = Resolver { scoping, imports: pre.imports, aliases: HashMap::new(), link };
+    let mut resolver = Resolver { scoping, imports: pre.imports, aliases: HashMap::new(), module_loaders: HashSet::new(), link };
     // Fixpoint over `const x = <runner path>` declarations: aliases of aliases resolve on later passes.
     loop {
         let mut pass = Deriver { resolver: &mut resolver, changed: false };
+        pass.visit_program(program);
+        if !pass.changed {
+            break;
+        }
+    }
+    // Then the bindings that hold a `require` function (`createRequire(...)` results and their aliases),
+    // on the finished import/alias identity.
+    loop {
+        let mut pass = LoaderDeriver { resolver: &mut resolver, changed: false };
         pass.visit_program(program);
         if !pass.changed {
             break;
@@ -229,8 +250,13 @@ pub struct Resolver<'s> {
     scoping: &'s Scoping,
     imports: HashMap<SymbolId, Origin>,
     aliases: HashMap<SymbolId, Path>,
+    /// Bindings whose value is a `require` function (see `is_module_loader`).
+    module_loaders: HashSet<SymbolId>,
     link: Option<Link<'s>>,
 }
+
+/// Modules exporting `createRequire` (Node's `module` builtin, either specifier form).
+const CREATE_REQUIRE_MODULES: [&str; 2] = ["node:module", "module"];
 
 pub fn unwrap<'e, 'a>(mut expr: &'e Expression<'a>) -> &'e Expression<'a> {
     loop {
@@ -278,6 +304,29 @@ impl<'s> Resolver<'s> {
     /// The import binding an identifier reference resolves to, if any.
     pub fn import_of(&self, ident: &IdentifierReference) -> Option<&Origin> {
         self.imports.get(&self.symbol_of(ident)?)
+    }
+
+    /// The callee loads a module by specifier: the CommonJS global `require`, a binding that holds the
+    /// `require` returned by `createRequire(...)` (any import form of `node:module`, any alias), or such a
+    /// call applied directly (`createRequire(url)("x")`). The one module-load predicate: source-import
+    /// rules and the edge rule's dynamic-load fact both ask it, so the two cannot disagree on what loads.
+    pub fn is_module_loader(&self, callee: &Expression) -> bool {
+        match unwrap(callee) {
+            Expression::Identifier(ident) => match self.symbol_of(ident) {
+                None => ident.name == "require",
+                Some(symbol) => self.module_loaders.contains(&symbol),
+            },
+            Expression::CallExpression(call) => self.is_create_require(&call.callee),
+            _ => false,
+        }
+    }
+
+    /// `createRequire` itself (not a call result): `import { createRequire } from "node:module"`,
+    /// `module.createRequire` of a default or namespace import, or a `const` alias of either.
+    fn is_create_require(&self, callee: &Expression) -> bool {
+        self.path_of(callee).filter(|p| !p.via_call).and_then(|p| p.export_ref()).is_some_and(|e| {
+            CREATE_REQUIRE_MODULES.iter().any(|m| e.is(m, &["createRequire"]) || e.is(m, &["default", "createRequire"]))
+        })
     }
 
     pub fn path_of(&self, input: &Expression) -> Option<Path> {
@@ -380,6 +429,28 @@ impl<'a> Visit<'a> for Deriver<'_, '_> {
     }
 }
 
+struct LoaderDeriver<'r, 's> {
+    resolver: &'r mut Resolver<'s>,
+    changed: bool,
+}
+
+impl<'a> Visit<'a> for LoaderDeriver<'_, '_> {
+    fn visit_variable_declarator(&mut self, decl: &VariableDeclarator<'a>) {
+        if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&decl.id, &decl.init) {
+            // `const req = createRequire(url)` or `const r = req` / `const r = require`
+            let holds_require = match unwrap(init) {
+                Expression::CallExpression(call) => self.resolver.is_create_require(&call.callee),
+                other @ Expression::Identifier(_) => self.resolver.is_module_loader(other),
+                _ => false,
+            };
+            if let Some(symbol) = id.symbol_id.get().filter(|_| holds_require) {
+                self.changed = self.resolver.module_loaders.insert(symbol) || self.changed;
+            }
+        }
+        walk::walk_variable_declarator(self, decl);
+    }
+}
+
 fn unresolved(root: String) -> Path {
     Path {
         origin: Origin { module: String::new(), export: String::new(), kind: OriginKind::Unresolved, root },
@@ -398,21 +469,85 @@ fn binding_property_name(property: &BindingProperty) -> Option<String> {
     }
 }
 
-/// The `Effect` module member a path names (`Effect.promise`, `import { promise } from "effect/Effect"`),
-/// proven by an import binding. Unresolved roots are not Effect: callers that accept unproven
+/// The export a reference names, independent of the import form that bound it. Every form that binds
+/// the same export yields the same value, so identity rules compare `ExportRef`s and never enumerate
+/// import forms:
+///
+/// ```text
+/// import { ManagedRuntime } from "effect"                    ManagedRuntime.make     ("effect", [ManagedRuntime, make])
+/// import { ManagedRuntime as M } from "effect"               M.make                  same
+/// import * as E from "effect"                                E.ManagedRuntime.make   same
+/// import * as ManagedRuntime from "effect/ManagedRuntime"    ManagedRuntime.make     same
+/// import { make } from "effect/ManagedRuntime"               make                    same
+/// const { make } = ManagedRuntime  (any of the above)        make                    same
+/// ```
+///
+/// Project re-exports are already followed by the resolver (`exports::Link`), so a barrel import
+/// yields the origin it forwards to. A default import names the export `default` (`import X from m`
+/// is `import { default as X } from m`); Effect packages are ESM without a default export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportRef {
+    pub module: String,
+    pub path: Vec<String>,
+}
+
+impl ExportRef {
+    /// `names` exported by `module`, in canonical form (see `effect_barrel`).
+    pub fn new(module: &str, names: &[&str]) -> Self {
+        Self::canonical(module.to_string(), names.iter().map(|n| n.to_string()).collect())
+    }
+
+    fn canonical(mut module: String, mut path: Vec<String>) -> Self {
+        while let Some((barrel, namespace)) = effect_barrel(&module) {
+            path.insert(0, namespace);
+            module = barrel;
+        }
+        Self { module, path }
+    }
+
+    /// `module` is `module` and the path is exactly `names`.
+    pub fn is(&self, module: &str, names: &[&str]) -> bool {
+        *self == ExportRef::new(module, names)
+    }
+}
+
+/// Effect-ecosystem packages (`effect`, `@effect/*`) publish every PascalCase module `<barrel>/<Module>`
+/// also as the namespace `<Module>` of its barrel (`effect/ManagedRuntime` is `ManagedRuntime` of
+/// `effect`, `@effect/platform-node/NodeRuntime` is `NodeRuntime` of `@effect/platform-node`,
+/// `effect/unstable/http/HttpClient` is `HttpClient` of `effect/unstable/http`). The module subpath is
+/// therefore folded into its barrel. Lowercase subpaths (`effect/unstable/http`, `@effect/vitest/utils`)
+/// are barrels or plain modules and are not folded; other packages keep their specifier verbatim.
+fn effect_barrel(module: &str) -> Option<(String, String)> {
+    if !(module.starts_with("effect/") || module.starts_with("@effect/")) {
+        return None;
+    }
+    let (barrel, last) = module.rsplit_once('/')?;
+    let is_module = last.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+    (is_module && barrel != "@effect").then(|| (barrel.to_string(), last.to_string()))
+}
+
+impl Path {
+    /// The export this path names, for an import-rooted path (`None` for unresolved roots).
+    pub fn export_ref(&self) -> Option<ExportRef> {
+        let mut path = match self.origin.kind {
+            OriginKind::Named => vec![self.origin.export.clone()],
+            OriginKind::Default => vec!["default".to_string()],
+            OriginKind::Namespace => vec![],
+            OriginKind::Unresolved => return None,
+        };
+        path.extend(self.members.iter().cloned());
+        Some(ExportRef::canonical(self.origin.module.clone(), path))
+    }
+}
+
+/// The `Effect` module member a path names (`Effect.promise`, `import { promise } from "effect/Effect"`,
+/// ...), proven by an import binding. Unresolved roots are not Effect: callers that accept unproven
 /// identifiers (runner references) handle `OriginKind::Unresolved` themselves.
-pub fn effect_member(path: &Path) -> Option<&str> {
-    let Path { origin, members, .. } = path;
-    if origin.module == "effect" && origin.kind == OriginKind::Named && origin.export == "Effect" && members.len() == 1 {
-        Some(&members[0])
-    } else if origin.module == "effect" && origin.kind == OriginKind::Namespace && members.len() == 2 && members[0] == "Effect" {
-        Some(&members[1])
-    } else if origin.module == "effect/Effect" && origin.kind == OriginKind::Namespace && members.len() == 1 {
-        Some(&members[0])
-    } else if (origin.module == "effect" || origin.module == "effect/Effect") && origin.kind == OriginKind::Named && members.is_empty() {
-        Some(&origin.export)
-    } else {
-        None
+pub fn effect_member(path: &Path) -> Option<String> {
+    let export = path.export_ref()?;
+    match export.path.as_slice() {
+        [module, member] if export.module == "effect" && module == "Effect" => Some(member.clone()),
+        _ => None,
     }
 }
 
@@ -424,12 +559,9 @@ fn runtime_packages(runtime: &str) -> [String; 2] {
     [format!("@effect/platform-{base}"), format!("@effect/platform-{base}-shared")]
 }
 
-fn runtime_package(module: &str, runtime: &str) -> bool {
-    runtime_packages(runtime).iter().any(|p| p == module)
-}
-
-fn runtime_submodule(module: &str, runtime: &str) -> bool {
-    runtime_packages(runtime).iter().any(|p| module.strip_prefix(p.as_str()).and_then(|rest| rest.strip_prefix('/')) == Some(runtime))
+/// `export.path` starts with `runtime` exported by one of its platform packages.
+fn names_runtime(export: &ExportRef, runtime: &str) -> bool {
+    export.path.first().is_some_and(|m| m == runtime) && runtime_packages(runtime).iter().any(|p| *p == export.module)
 }
 
 /// The runner a path names, if any. A path that is the *result* of a call (`Path::via_call`) is not a
@@ -437,10 +569,11 @@ fn runtime_submodule(module: &str, runtime: &str) -> bool {
 /// `ManagedRuntime.make(...)` result, which are that instance's runners.
 fn classify(path: &Path, contract: &Contract) -> Option<(RunnerKind, String, bool)> {
     let Path { origin, members, binding_verified, via_call } = path;
+    let export = path.export_ref();
     if !via_call {
         // Effect.run*
         let member: Option<String> = if let Some(m) = effect_member(path) {
-            Some(m.to_string())
+            Some(m)
         } else if origin.kind == OriginKind::Unresolved {
             Some(if members.is_empty() { origin.root.clone() } else { members.last().cloned().unwrap() })
         } else {
@@ -453,11 +586,7 @@ fn classify(path: &Path, contract: &Contract) -> Option<(RunnerKind, String, boo
         }
         // *Runtime.runMain
         for runtime in &contract.runtimes {
-            let hit = (runtime_package(&origin.module, runtime) && origin.kind == OriginKind::Named && origin.export == *runtime && members.len() == 1 && members[0] == "runMain")
-                || (runtime_package(&origin.module, runtime) && origin.kind == OriginKind::Namespace && members.len() == 2 && members[0] == *runtime && members[1] == "runMain")
-                || (runtime_submodule(&origin.module, runtime) && origin.kind == OriginKind::Namespace && members.len() == 1 && members[0] == "runMain")
-                || (runtime_submodule(&origin.module, runtime) && origin.kind == OriginKind::Named && origin.export == "runMain" && members.is_empty());
-            if hit {
+            if export.as_ref().is_some_and(|e| names_runtime(e, runtime) && e.path.len() == 2 && e.path[1] == "runMain") {
                 return Some((RunnerKind::RuntimeMain, format!("{runtime}.runMain"), *binding_verified));
             }
             if origin.kind == OriginKind::Unresolved && origin.root == *runtime && members.len() == 1 && members[0] == "runMain" {
@@ -466,20 +595,14 @@ fn classify(path: &Path, contract: &Contract) -> Option<(RunnerKind, String, boo
         }
     }
     // ManagedRuntime: the constructor call is a runner reference; so is each runner member of its result.
-    if origin.module == "effect" {
-        let is_managed = (origin.kind == OriginKind::Named && origin.export == "ManagedRuntime")
-            || (origin.kind == OriginKind::Namespace && members.first().is_some_and(|m| m == "ManagedRuntime"));
-        if is_managed {
-            let offset = if origin.kind == OriginKind::Namespace { 1 } else { 0 };
-            if !via_call && members.len() == offset + 1 && members[offset] == "make" {
-                return Some((RunnerKind::ManagedRun, "ManagedRuntime.make".into(), *binding_verified));
-            }
-            if *via_call && members.len() == offset + 2 && members[offset] == "make" && contract.managed_runner_members.contains(&members[offset + 1]) {
-                return Some((RunnerKind::ManagedRun, format!("ManagedRuntime.{}", members[offset + 1]), *binding_verified));
-            }
+    let export = export.filter(|e| e.module == "effect")?;
+    match export.path.as_slice() {
+        [m, make] if m == "ManagedRuntime" && make == "make" && !via_call => Some((RunnerKind::ManagedRun, "ManagedRuntime.make".into(), *binding_verified)),
+        [m, make, runner] if m == "ManagedRuntime" && make == "make" && *via_call && contract.managed_runner_members.contains(runner) => {
+            Some((RunnerKind::ManagedRun, format!("ManagedRuntime.{runner}"), *binding_verified))
         }
+        _ => None,
     }
-    None
 }
 
 /// Identity of a reference expression: its span (a member chain and its root share a start, not an end).
@@ -550,11 +673,16 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         self.applied.insert(expr_key(&call.callee));
         self.mark_arguments(&call.arguments);
-        if let Expression::Identifier(ident) = &call.callee {
-            // The CommonJS global only: a locally bound `require` is not a module load.
-            if ident.name == "require" && self.resolver.symbol_of(ident).is_none() {
-                self.facts.dynamic_loads.push(call.span.start);
-            }
+        if let Some(path) = self.resolver.path_of(&call.callee) {
+            let head = match path.export_ref() {
+                Some(export) => export.path.first().map(|name| CallHead::Export { module: export.module.clone(), name: name.clone() }),
+                None if path.origin.kind == OriginKind::Unresolved => Some(CallHead::Global(path.origin.root.clone())),
+                None => None,
+            };
+            self.facts.call_heads.extend(head);
+        }
+        if self.resolver.is_module_loader(&call.callee) {
+            self.facts.dynamic_loads.push(call.span.start);
         }
         walk::walk_call_expression(self, call);
     }
@@ -953,4 +1081,49 @@ fn implementation_exports(program: &Program) -> HashSet<String> {
         }
     }
     exported
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn path(module: &str, kind: OriginKind, export: &str, members: &[&str]) -> Path {
+        Path {
+            origin: Origin { module: module.into(), export: export.into(), kind, root: String::new() },
+            members: members.iter().map(|m| m.to_string()).collect(),
+            binding_verified: true,
+            via_call: false,
+        }
+    }
+
+    #[test]
+    fn every_import_form_of_one_export_has_one_export_ref() {
+        let make = ExportRef::new("effect", &["ManagedRuntime", "make"]);
+        let forms = [
+            path("effect", OriginKind::Named, "ManagedRuntime", &["make"]),
+            path("effect", OriginKind::Namespace, "*", &["ManagedRuntime", "make"]),
+            path("effect/ManagedRuntime", OriginKind::Namespace, "*", &["make"]),
+            path("effect/ManagedRuntime", OriginKind::Named, "make", &[]),
+        ];
+        for form in &forms {
+            assert_eq!(form.export_ref().as_ref(), Some(&make), "{form:?}");
+        }
+        assert_eq!(ExportRef::new("effect/ManagedRuntime", &["make"]), make);
+        assert_eq!(
+            path("@effect/platform-node/NodeRuntime", OriginKind::Named, "runMain", &[]).export_ref(),
+            Some(ExportRef::new("@effect/platform-node", &["NodeRuntime", "runMain"]))
+        );
+        assert_eq!(
+            path("effect/unstable/http/HttpClient", OriginKind::Namespace, "*", &["get"]).export_ref(),
+            Some(ExportRef { module: "effect/unstable/http".into(), path: vec!["HttpClient".into(), "get".into()] })
+        );
+    }
+
+    #[test]
+    fn only_effect_packages_fold_module_subpaths() {
+        assert_eq!(ExportRef::new("vite-plus/test", &["it"]), ExportRef { module: "vite-plus/test".into(), path: vec!["it".into()] });
+        assert_eq!(ExportRef::new("@effect/vitest", &["it"]), ExportRef { module: "@effect/vitest".into(), path: vec!["it".into()] });
+        assert_eq!(ExportRef::new("@other/pkg/Module", &["x"]).module, "@other/pkg/Module");
+        assert_eq!(path("x", OriginKind::Unresolved, "", &[]).export_ref(), None);
+    }
 }

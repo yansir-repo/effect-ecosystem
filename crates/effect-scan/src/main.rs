@@ -1,3 +1,11 @@
+/// The manifest's file name, as a literal so `concat!` can embed it (the CLI usage text); `manifest::MANIFEST_NAME` is the value.
+macro_rules! manifest_name {
+    () => {
+        ".effect-skill.json"
+    };
+}
+
+mod baseline;
 mod contracts;
 mod diagnostics;
 mod expires;
@@ -12,7 +20,7 @@ mod scan;
 mod source;
 mod util;
 
-use serde_json::{json, Value};
+use serde_json::Value;
 use projection::cli::{self, OutputMode, USAGE_EXIT_CODE};
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -69,10 +77,6 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if parsed.flag("--list-implemented-rules") {
-        println!("{}", json!(scan::implemented_rules(&registry)));
-        return ExitCode::SUCCESS;
-    }
     let root = match parsed.positional.first() {
         Some(p) => PathBuf::from(p),
         None => std::env::current_dir().unwrap_or_default(),
@@ -82,6 +86,17 @@ fn main() -> ExitCode {
         eprintln!("root is not a directory: {}", root.display());
         return ExitCode::from(2);
     }
+    let baseline_path = match (parsed.value("--baseline"), parsed.value("--write-baseline")) {
+        (Some(_), Some(_)) => return usage("--baseline and --write-baseline are exclusive: write a baseline, or gate against one"),
+        (read, _) => read,
+    };
+    let baseline = match baseline_path.as_deref().map(baseline::Baseline::load).transpose() {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
     let options = scan::Options {
         strict: parsed.flag("--strict"),
         manifest_path: parsed.value("--manifest"),
@@ -89,8 +104,13 @@ fn main() -> ExitCode {
         profile: parsed.flag("--profile"),
         timings: parsed.flag("--timings"),
         evidence_dir: parsed.value("--evidence"),
-        gate_summary: matches!(mode, OutputMode::GateJson | OutputMode::Human),
+        gate_summary: matches!(mode, OutputMode::GateJson | OutputMode::Human | OutputMode::Agent),
         rules_override,
+        baseline: match (baseline, parsed.value("--write-baseline")) {
+            (Some(b), _) => Some(scan::BaselineMode::Gate(b)),
+            (None, Some(path)) => Some(scan::BaselineMode::Write(path)),
+            (None, None) => None,
+        },
     };
     let result = match scan::run(&root, &options, &registry) {
         Ok(r) => r,
@@ -101,8 +121,29 @@ fn main() -> ExitCode {
     };
     let summary = scan::summarize(&result.findings);
     let errors = summary["errors"].as_u64().unwrap_or(0);
-    let doc = cli::raw_document(&result.findings, &summary, &result.warnings, &result.extras);
-    cli::emit(mode, &doc);
+    if mode == OutputMode::Agent {
+        let active: Vec<findings::Finding> = result.findings.iter().filter(|f| !f.baselined).cloned().collect();
+        let build_id = projection::build_info::embedded()["buildId"].as_str().unwrap_or("unknown").to_string();
+        let manifest_name = options.manifest_path.clone().unwrap_or_else(|| manifest_name!().to_string());
+        print!(
+            "{}",
+            projection::agent::render(&projection::agent::Input {
+                findings: &active,
+                baseline: result.extras.get("baseline"),
+                registry: &registry,
+                warnings: &result.warnings,
+                signals: result.extras.get("signals").and_then(|s| s.as_array()).map(Vec::as_slice).unwrap_or(&[]),
+                root: &root,
+                manifest_loaded: result.manifest_loaded,
+                manifest_name: &manifest_name,
+                evidence_dir: options.evidence_dir.as_deref(),
+                build_id: &build_id,
+            })
+        );
+    } else {
+        let doc = cli::raw_document(&result.findings, &summary, &result.warnings, &result.extras);
+        cli::emit(mode, &doc);
+    }
     ExitCode::from(if errors > 0 { 1 } else { 0 })
 }
 

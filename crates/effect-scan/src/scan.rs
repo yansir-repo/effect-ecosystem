@@ -1,5 +1,5 @@
 use crate::findings::{Finding, Registry};
-use crate::manifest::{self, Manifest};
+use crate::manifest::{self, Manifest, SelectorScope, MANIFEST_NAME};
 use crate::facts::{Contract, RunnerKind};
 use crate::projection::Timings;
 use crate::rules::ImportMatcher;
@@ -7,7 +7,7 @@ use crate::source::{self, SourceFacts};
 use crate::util::{self, locale_compare, matches_any, rel};
 use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -25,6 +25,15 @@ pub struct Options {
     pub gate_summary: bool,
     /// `--rules <file>` (test only): the rule contract was replaced; recorded in `warnings`.
     pub rules_override: Option<String>,
+    /// `--baseline <file>` / `--write-baseline <file>`.
+    pub baseline: Option<BaselineMode>,
+}
+
+pub enum BaselineMode {
+    /// Recorded findings are reported, not blocking.
+    Gate(crate::baseline::Baseline),
+    /// Record this scan's findings at the path, then gate this run against that record.
+    Write(String),
 }
 
 pub struct FileRoles {
@@ -59,26 +68,15 @@ pub struct ScanResult {
     pub warnings: Vec<String>,
     /// Projection outputs (signals, profile, gateSummary, evidence...), merged into the raw result.
     pub extras: serde_json::Map<String, Value>,
+    /// A manifest was found and valid (the scan knows which files are application source).
+    pub manifest_loaded: bool,
 }
 
-/// Rules whose verdict this build computes; the rest of the contract is not yet ported.
+/// Rule kinds evaluated from a rule's `scanner` data alone; `projection` rules are evaluated by the stage
+/// code that names them. Which rules exist is the contract's; that each is implemented is proven by
+/// behaviour (fixture-coverage: every rule has a canonical bad fixture that must report exactly it),
+/// not by a list a stage declares about itself.
 pub const IMPLEMENTED_KINDS: [&str; 2] = ["source-import", "source-ast"];
-
-pub fn implemented_rules(registry: &Registry) -> Vec<String> {
-    let mut ids: Vec<String> = registry
-        .rules
-        .iter()
-        .filter(|r| r.scanner.get("kind").and_then(Value::as_str).is_some_and(|k| IMPLEMENTED_KINDS.contains(&k)))
-        .map(|r| r.id.clone())
-        .collect();
-    for stage in [MANIFEST_RULES.as_slice(), EDGE_RULES.as_slice(), crate::contracts::RULES, crate::package::RULES, crate::diagnostics::RULES, crate::projection::RULES] {
-        ids.extend(stage.iter().map(|s| s.to_string()));
-    }
-    ids
-}
-
-const MANIFEST_RULES: [&str; 2] = ["EFF000", "EFF903"];
-const EDGE_RULES: [&str; 3] = ["EFF400", "EFF403", "EFF404"];
 
 pub fn run(root: &Path, options: &Options, registry: &Registry) -> Result<ScanResult, String> {
     let mut timings = Timings::new();
@@ -90,8 +88,13 @@ pub fn run(root: &Path, options: &Options, registry: &Registry) -> Result<ScanRe
         warnings.insert(0, format!("rule contract replaced by --rules {path} (test-only override); results are not comparable with the embedded contract"));
     }
     let manifest = loaded.manifest;
+    let manifest_loaded = manifest.is_some();
     let contract = Contract::from_manifest_schema(&manifest::schema_value()).with_platform_constructors(crate::contracts::platform_constructors(registry));
-    let (files, skipped_symlinks) = collect_source_files(root, manifest.as_ref(), &contract)?;
+    let (files, skipped_symlinks, discovered) = collect_source_files(root, manifest.as_ref(), &contract, &registry.scope)?;
+    if let Some(m) = manifest.as_ref() {
+        let manifest_file = util::to_posix(options.manifest_path.as_deref().unwrap_or(MANIFEST_NAME));
+        findings.extend(stale_selector_findings(root, m, &manifest_file, &files, &discovered, registry));
+    }
     warnings.extend(skipped_symlinks.iter().map(|link| format!("{link} is a symlink and was not scanned (symlinks are not followed; its target is scanned at its own path)")));
     timings.mark("collectSourceFiles");
     let ctx = ScanContext { root, options, registry, manifest: manifest.as_ref(), files: &files, contract: &contract };
@@ -117,6 +120,16 @@ pub fn run(root: &Path, options: &Options, registry: &Registry) -> Result<ScanRe
     let compiler_reported: std::collections::HashSet<&str> = compiled.iter().filter(|f| f.rule_id == "EFF504").map(|f| f.file.as_str()).collect();
     findings.extend(parse_failures.into_iter().filter(|f| !compiler_reported.contains(f.file.as_str())));
     findings.extend(compiled.iter().cloned());
+    // A source rule's upstream findings take the rule's scope (test files, include/exclude) exactly as its
+    // syntax findings do; the scope is applied here, where both paths meet. Then one finding per line: the
+    // syntax finding (added first, it carries the hit's context) is kept. Projection rules may report
+    // several instances on one line (EFF900 selectors) and are untouched.
+    let by_file: HashMap<&str, &SourceFile> = files.iter().map(|f| (f.relative.as_str(), f)).collect();
+    let in_scope = |f: &Finding| {
+        f.family != "source" || registry.meta(&f.rule_id).zip(by_file.get(f.file.as_str())).is_some_and(|(rule, file)| !skip_file(file, &rule.scanner))
+    };
+    let mut seen = std::collections::HashSet::new();
+    findings.retain(|f| in_scope(f) && (f.family != "source" || seen.insert((f.rule_id.clone(), f.file.clone(), f.line))));
     timings.mark("diagnostics");
     let raw = findings.clone();
     findings = apply_suppressions(findings, manifest.as_ref(), registry);
@@ -129,43 +142,93 @@ pub fn run(root: &Path, options: &Options, registry: &Registry) -> Result<ScanRe
         locale_compare(&a.file, &b.file).then(a.line.cmp(&b.line)).then(locale_compare(&a.rule_id, &b.rule_id))
     });
     timings.mark("sortFindings");
+    // Before the projection, so the gate summary and the evidence see the baselined state.
+    let written;
+    let baseline = match &options.baseline {
+        None => None,
+        Some(BaselineMode::Gate(b)) => Some(b),
+        Some(BaselineMode::Write(path)) => {
+            written = crate::baseline::Baseline::write(path, &findings, registry)?;
+            Some(&written)
+        }
+    };
+    if let Some(baseline) = baseline {
+        let applied = baseline.apply(&mut findings, registry);
+        extras.insert("baseline".into(), json!({ "path": baseline.path(), "matched": applied.matched, "stale": applied.stale }));
+    }
     // Facts a rule could not decide, handed to the projection as `{ id: "<rule>:<file>:<line>", reason }`.
     extras.insert(
         "notProvenFacts".into(),
         Value::Array(not_proven_facts.iter().map(|f| json!({ "id": format!("{}:{}:{}", f.rule_id, f.file, f.line), "reason": f.reason })).collect()),
     );
     crate::projection::build(&ctx, &findings, &warnings, &mut extras, &mut timings)?;
-    Ok(ScanResult { findings, warnings, extras })
+    Ok(ScanResult { findings, warnings, extras, manifest_loaded })
+}
+
+/// The directory a hostTooling glob of the form `<literal dir>/**` excludes whole: discovery prunes it.
+fn prune_root(glob: &str) -> Option<String> {
+    static DIR_GLOB: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([^*?\[\]{}()!]+)/\*\*$").unwrap());
+    let normalized = util::to_posix(glob).trim_end_matches('/').to_string();
+    let prefix = DIR_GLOB.captures(&normalized)?.get(1)?.as_str().trim_end_matches('/').to_string();
+    (!prefix.is_empty() && prefix != "." && !prefix.contains("..")).then_some(prefix)
 }
 
 fn host_tooling_prune_dirs(manifest: Option<&Manifest>) -> Vec<String> {
-    let re = Regex::new(r"^([^*?\[\]{}()!]+)/\*\*$").unwrap();
-    let mut out: Vec<String> = manifest
-        .map(|m| m.host_tooling_paths.iter())
-        .into_iter()
-        .flatten()
-        .filter_map(|glob| {
-            let normalized = util::to_posix(glob).trim_end_matches('/').to_string();
-            let prefix = re.captures(&normalized)?.get(1)?.as_str().trim_end_matches('/').to_string();
-            (!prefix.is_empty() && prefix != "." && !prefix.contains("..")).then_some(prefix)
-        })
-        .collect();
+    let mut out: Vec<String> = manifest.map(|m| m.host_tooling_paths.iter()).into_iter().flatten().filter_map(|glob| prune_root(glob)).collect();
     out.sort();
     out.dedup();
     out
 }
 
-fn collect_source_files(root: &Path, manifest: Option<&Manifest>, contract: &Contract) -> Result<(Vec<SourceFile>, Vec<String>), String> {
+/// Source discovery before hostTooling exclusion: the listed files plus the pruned hostTooling
+/// directories known to hold source. The universe of `SelectorScope::Discovered`.
+struct Discovered {
+    files: Vec<String>,
+    pruned_with_source: Vec<String>,
+}
+
+/// EFF900 for every validated manifest selector (`Manifest::path_selectors`) that matches no file of
+/// its scope: a stale declaration, reported like a stale `nativeDependencyBoundaries` entry.
+fn stale_selector_findings(root: &Path, manifest: &Manifest, manifest_file: &str, files: &[SourceFile], discovered: &Discovered, registry: &Registry) -> Vec<Finding> {
+    manifest
+        .path_selectors()
+        .into_iter()
+        .filter(|selector| {
+            let matches = |path: &str| matches_any(path, std::slice::from_ref(&selector.pattern.to_string()));
+            let live = match selector.scope {
+                SelectorScope::Scanned => files.iter().any(|f| matches(&f.relative)),
+                SelectorScope::Anchored => {
+                    files.iter().any(|f| matches(&f.relative)) || manifest.anchor_files(manifest_file).any(|a| root.join(a).is_file() && matches(a))
+                }
+                SelectorScope::Discovered => {
+                    discovered.files.iter().any(|f| matches(f)) || prune_root(selector.pattern).is_some_and(|r| discovered.pruned_with_source.contains(&r))
+                }
+            };
+            !live
+        })
+        .map(|selector| {
+            let scope = match selector.scope {
+                SelectorScope::Scanned => "scanned source file",
+                SelectorScope::Anchored => "scanned source file or package-level finding anchor",
+                SelectorScope::Discovered => "source file",
+            };
+            let message = format!("{} {}: selector matches no {scope} under the scan root (stale declaration)", selector.entry, selector.pattern);
+            let package = manifest.package_for_file(selector.pattern).map(|p| p.path.as_str());
+            registry.finding("EFF900", manifest_file, 1, "", Some(&message), package)
+        })
+        .collect()
+}
+
+fn collect_source_files(root: &Path, manifest: Option<&Manifest>, contract: &Contract, scope: &util::Scope) -> Result<(Vec<SourceFile>, Vec<String>, Discovered), String> {
     let prune = host_tooling_prune_dirs(manifest);
-    let collected = util::collect_files(root, &prune)?;
+    let collected = util::collect_files(root, &prune, scope)?;
     let paths = collected.files;
-    let default_tests = util::default_test_globs();
+    let mut discovered = Discovered { files: Vec::new(), pruned_with_source: collected.pruned_with_source };
+    let default_tests = scope.default_test_globs();
     let mut files = Vec::new();
     for path in paths {
         let relative = rel(root, &path);
-        if relative.ends_with(".d.ts") || relative.ends_with(".d.mts") || relative.ends_with(".d.cts") {
-            continue;
-        }
+        discovered.files.push(relative.clone());
         // Lossy decoding: a source file in another encoding (latin-1 comments) still has facts; a file that is
         // not valid UTF-8 must not abort the scan of every other file.
         let text = String::from_utf8_lossy(&fs::read(&path).map_err(|e| format!("cannot read {relative}: {e}"))?).into_owned();
@@ -192,7 +255,7 @@ fn collect_source_files(root: &Path, manifest: Option<&Manifest>, contract: &Con
         });
     }
     link_reexports(root, &mut files, contract);
-    Ok((files, collected.skipped_symlinks))
+    Ok((files, collected.skipped_symlinks, discovered))
 }
 
 fn abs_path(root: &Path, relative: &str) -> PathBuf {
@@ -244,7 +307,8 @@ fn skip_file(file: &SourceFile, scanner: &Value) -> bool {
     file.roles.test
 }
 
-/// `source-import` and `source-ast` rules: every hit of a rule is a finding, one per line.
+/// `source-import` and `source-ast` rules: every hit of a rule is a finding, one per line, located at
+/// the line's first hit.
 fn scan_source_rules(files: &[SourceFile], registry: &Registry) -> Vec<Finding> {
     let mut findings = Vec::new();
     for rule in &registry.rules {
@@ -258,15 +322,17 @@ fn scan_source_rules(files: &[SourceFile], registry: &Registry) -> Vec<Finding> 
             if skip_file(file, &rule.scanner) {
                 continue;
             }
-            let mut lines: Vec<u32> = match &matcher {
-                Some(m) => file.facts.imports.iter().filter(|i| m.matches(&i.specifier)).map(|i| i.line).collect(),
-                None => file.facts.selector(selector).expect("Registry::from_json validated the selector").clone(),
+            // Imports are module-level declarations: they have a location, not a code-world context.
+            let mut hits: Vec<(crate::source::Loc, Option<crate::rules::Context>)> = match &matcher {
+                Some(m) => file.facts.imports.iter().filter(|i| m.matches(&i.specifier)).map(|i| (i.loc, None)).collect(),
+                None => file.facts.selector(selector).expect("Registry::from_json validated the selector").iter().map(|(l, c)| (*l, Some(*c))).collect(),
             };
-            lines.sort_unstable();
-            lines.dedup();
-            for line in lines {
-                let text = file.lines.get(line as usize - 1).map(|l| l.trim().to_string()).unwrap_or_default();
-                findings.push(registry.finding(&rule.id, &file.relative, line, &text, None, file.package.as_deref()));
+            hits.sort_unstable_by_key(|(l, _)| (l.line, l.column));
+            hits.dedup_by_key(|(l, _)| l.line);
+            for (loc, context) in hits {
+                let text = file.lines.get(loc.line as usize - 1).map(|l| l.trim().to_string()).unwrap_or_default();
+                let finding = registry.finding(&rule.id, &file.relative, loc.line, &text, None, file.package.as_deref());
+                findings.push(finding.with_span(Some((loc.column, loc.end_column))).with_context(context.map(crate::rules::Context::as_str)));
             }
         }
     }
@@ -296,8 +362,11 @@ fn parse_line_suppression(text: &str) -> Option<LineSuppression> {
     Some(LineSuppression { rule_id: caps[1].to_string(), reason, expires })
 }
 
+/// The rule that reports invalid `eff-ignore` comments; it is never suppressible itself.
+const SUPPRESSION_DRIFT: &str = "EFF909";
+
 fn is_suppressed(finding: &Finding, manifest: Option<&Manifest>) -> bool {
-    if matches!(finding.rule_id.as_str(), "EFF400" | "EFF401") {
+    if matches!(finding.rule_id.as_str(), "EFF400" | "EFF401" | SUPPRESSION_DRIFT) {
         return false;
     }
     if let Some(parsed) = parse_line_suppression(&finding.line_text) {
@@ -311,14 +380,19 @@ fn is_suppressed(finding: &Finding, manifest: Option<&Manifest>) -> bool {
         || manifest.generated_globs.iter().any(|g| util::glob_to_regex(g).is_match(&file))
 }
 
+/// Drops suppressed findings. A reason-less `eff-ignore` does not suppress, and is itself reported
+/// (EFF909) once per comment that would have applied, in every mode; `suppression_drift` owns only
+/// the `--fail-on-suppression-drift` checks, so no comment is reported twice.
 fn apply_suppressions(findings: Vec<Finding>, manifest: Option<&Manifest>, registry: &Registry) -> Vec<Finding> {
     let mut kept = Vec::new();
-    let mut drift = Vec::new();
+    let mut drift: Vec<Finding> = Vec::new();
     for finding in findings {
         if let Some(parsed) = parse_line_suppression(&finding.line_text) {
             if parsed.rule_id == finding.rule_id && parsed.reason.as_deref().is_none_or(str::is_empty) {
-                let msg = format!("eff-ignore {} requires reason=\"...\"", finding.rule_id);
-                drift.push(registry.finding(&finding.rule_id, &finding.file, finding.line, &finding.line_text, Some(&msg), finding.package.as_deref()));
+                if !drift.iter().any(|d| d.file == finding.file && d.line == finding.line) {
+                    let msg = format!("eff-ignore {} requires reason=\"...\"", finding.rule_id);
+                    drift.push(registry.finding(SUPPRESSION_DRIFT, &finding.file, finding.line, &finding.line_text, Some(&msg), finding.package.as_deref()));
+                }
                 kept.push(finding);
                 continue;
             }
@@ -341,10 +415,7 @@ fn suppression_drift(files: &[SourceFile], manifest: Option<&Manifest>, raw: &[F
             let Some(s) = parse_line_suppression(text) else { continue };
             let line = index as u32 + 1;
             let trimmed = text.trim();
-            let mk = |msg: String| registry.finding(&s.rule_id, &file.relative, line, trimmed, Some(&msg), None);
-            if s.reason.as_deref().is_none_or(str::is_empty) {
-                out.push(mk(format!("eff-ignore {} requires reason=\"...\"", s.rule_id)));
-            }
+            let mk = |msg: String| registry.finding(SUPPRESSION_DRIFT, &file.relative, line, trimmed, Some(&msg), None);
             if let Some(expires) = &s.expires {
                 match crate::expires::parse_expires(expires) {
                     Some(at) if at < now => out.push(mk(format!("eff-ignore {} expired at {}", s.rule_id, expires))),
@@ -365,10 +436,12 @@ pub fn summarize(findings: &[Finding]) -> Value {
     for f in findings {
         *by_rule.entry(&f.rule_id).or_default() += 1;
     }
+    // errors / warnings count what the gate acts on; baselined findings are counted apart.
     json!({
         "total": findings.len(),
-        "errors": findings.iter().filter(|f| f.severity == "error").count(),
-        "warnings": findings.iter().filter(|f| f.severity == "warning").count(),
+        "errors": findings.iter().filter(|f| f.severity == "error" && !f.baselined).count(),
+        "warnings": findings.iter().filter(|f| f.severity == "warning" && !f.baselined).count(),
+        "baselined": findings.iter().filter(|f| f.baselined).count(),
         "byRule": by_rule,
     })
 }

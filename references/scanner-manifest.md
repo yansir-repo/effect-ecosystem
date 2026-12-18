@@ -18,23 +18,28 @@ Gate actionability is fixed: error findings are `BLOCK`, warning findings are
 
 ## Source languages
 
-Source discovery covers `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, and
-`.cjs`. The oxc parser and semantic model supply AST and binding facts for all of them
-(no type checker is involved in source rules); a JavaScript extension does not bypass source rules or terminal ownership.
-Declaration files (`.d.ts`, `.d.mts`, `.d.cts`) are not executable source. Default
-test classification recognizes `.test` and `.spec` before every supported
-extension, and every file under a `__tests__/`, `test/` or `tests/` directory at any
-depth; explicit `testGlobs` still replaces that default.
+What is source is owned by the `scope` object of `contracts/rules.json`; the scanner
+enumerates and classifies files from it and from nothing else. `sourceExtensions` are
+the supported extensions (TypeScript and JavaScript, ESM and CommonJS). The oxc parser
+and semantic model supply AST and binding facts for all of them (no type checker is
+involved in source rules); a JavaScript extension does not bypass source rules or
+terminal ownership. `declarationSuffixes` name declaration files, which are not
+executable source. `defaultTests` is a role, not an exclusion: a file matching an infix
+before a source extension, or under one of its directories at any depth, is test code
+(source rules skip it, test-scoped rules such as EFF200 read it); explicit `testGlobs`
+still replaces that default.
 
 Discovery: inside a Git repository the file list is `git ls-files --cached --others
 --exclude-standard`, so `.gitignore` decides what is source (an unignored `build/` or a
-tracked `dist/` is scanned). Outside a repository the scanner walks the directory and skips
-only `dist`, `coverage` and `.next`; `build` and `out` are scanned. In both modes `.git`,
-`.cst`, `node_modules`, `dist-dev` and `dist-installed` are never source. Exclude generated
-code explicitly with `generatedPaths` or `hostTooling`.
+tracked `dist/` is scanned). Outside a repository the scanner walks the directory and also
+skips `walkIgnoredDirectories`; `build` and `out` are scanned. In both modes
+`ignoredDirectories` are never source. Exclude generated code explicitly with
+`generatedPaths` or `hostTooling`.
 
 CommonJS source is inspected, but `require()` is not proof of an approved ESM
-runtime import and remains subject to EFF404. Unsupported or unresolved bindings
+runtime import and remains subject to EFF404. A `require` obtained from
+`createRequire(...)` (`node:module`, any import form or alias) is the same module load:
+source-import rules and EFF404 report it exactly like the CommonJS global. Unsupported or unresolved bindings
 do not acquire execution permission merely by matching a runner name.
 
 ## Manifest
@@ -97,7 +102,15 @@ be forbidden by an active capability requirement for its shape. A declaration
 admits only that forbidden dependency fact: other dependencies and missing
 Effect capabilities still fail. Unknown packages, duplicate pairs, removed
 dependencies, and no-longer-applicable restrictions fail with EFF900 rather than
-silently retaining an unused allowance. Owner and reason are mandatory. This
+silently retaining an unused allowance.
+
+An admitted boundary for a dependency that a requirement forbids also declares
+who owns that requirement's provider role in that package. For shape `ai` the
+provider (`@effect/ai-*` or `aiProviderTransports[]`) is the AI loop owner, an
+ownership choice rather than a capability: when the host framework owns the loop
+and requires `ai` / `@ai-sdk/*` (for example a Cloudflare Think app), the admitted
+boundary for that dependency is the declared owner, and no `@effect/ai-*`
+provider or transport is demanded in addition. Owner and reason are mandatory. This
 mechanism does not admit source imports or runtime execution; those rules retain
 their own independently verified boundaries.
 
@@ -337,6 +350,25 @@ Missing `.effect-skill.json` is an infra error.
 
 Invalid manifest JSON or schema shape is an infra error.
 
+Stale declarations are EFF900 too. A manifest selector that grants an exemption,
+ownership or reclassification must match at least one file it applies to:
+
+- `allowedAdapters[].path`: a file a finding can be reported on — a scanned
+  source file, or a package-level anchor (the manifest, a declared package's
+  `package.json`, a declared wrangler config), since package rules such as EFF303
+  and EFF906 report there. A selector inside `hostTooling`, which is never
+  scanned, is stale;
+- `aiProviderTransports[].path`: a scanned source file (a transport is code);
+- `hostTooling[].path`: a discovered source file (a pruned `<dir>/**` counts when
+  the directory holds source).
+
+Not validated as file selectors: `executableEdges[].path` (a missing edge file is
+already EFF401), `generatedPaths[].glob` (generated output may be absent before
+codegen and is usually gitignored, and the glob also covers non-source files such
+as `.d.ts`), `testGlobs` (a naming convention for files as they are added),
+`packages[].path` and `wranglerPath` (a missing package fails every shape
+requirement; a missing wrangler config is EFF905), and `gate.notProven` ids.
+
 ### EFF901 missing-tsc
 
 Strict mode requires a project-local TypeScript of the supported major (7)
@@ -405,8 +437,11 @@ Effect major.
 The supported v4 HTTP capability requires `effect` (including unstable HTTP).
 Forbidden native dependency findings are emitted independently per dependency;
 missing capability findings are separate. An exact `nativeDependencyBoundaries`
-declaration can admit a host-required dependency, never the missing capability
-or an unrelated forbidden dependency.
+declaration can admit a host-required dependency, never a missing capability
+(`allOf` / `anyOf`, e.g. `effect`) or an unrelated forbidden dependency. A
+requirement's provider (`providerPrefixAnyOf`, EFF312) is not a capability but
+the declared owner of the loop; an admitted boundary for a dependency forbidden
+by that same requirement, in that same package, declares the host as that owner.
 
 ### EFF311 http-client-without-effect-platform
 
@@ -415,8 +450,18 @@ HTTP client libraries.
 
 ### EFF312 ai-without-effect-ai
 
-AI capability must be owned by `@effect/ai` in v3 or the v4 capability
-contract. Provider SDKs are terminal adapters only.
+Shape `ai` requires `effect` (`effect/ai`); that capability is never admitted by a
+boundary. The package's AI loop must also have a declared owner, one of:
+
+- `effect/ai`: an `@effect/ai-*` provider package, or an `aiProviderTransports[]`
+  entry owned by this package (the longest matching manifest package path; a
+  transport in a nested package never satisfies its parent);
+- the host: an admitted `nativeDependencyBoundaries` entry for this package whose
+  dependency EFF312 forbids (`ai`, `@ai-sdk/*`, ...), meaning the host framework
+  owns the loop and requires that SDK.
+
+Forbidden provider SDK dependencies without an admitted boundary are findings of
+their own. Provider SDKs are terminal adapters only.
 
 ### EFF321 missing-effect-vitest
 
@@ -481,7 +526,17 @@ version-gated rules pause until they agree.
 
 ### EFF200 effect-test-without-effect-vitest
 
-Effect tests must use `@effect/vitest`.
+Effect test suites must use `@effect/vitest`. Test scope (`testGlobs` or the
+default globs) decides what is test code; a file in test scope is a *suite* only
+when it defines tests: it calls `describe` / `it` / `suite` / `test` (or a member
+or derivative such as `it.effect`, `describe.each(...)`, `it.extend(...)`)
+exported by a test framework listed in the rule's `scanner.testFrameworks`
+(`vitest`, `@effect/vitest`, `vite-plus/test`, `bun:test`, `node:test`,
+`@jest/globals`), in any import form, or as an unbound global. A test-support
+module in test scope that defines no tests (a shared fixture building an Effect
+layer, imported by suites) is not a suite: it needs no `@effect/vitest` import and
+stays test code for every other rule. Do not narrow `testGlobs` to exempt such a
+module; that reclassifies it as production code.
 
 ### EFF400 run-outside-executable-edge
 
@@ -503,7 +558,13 @@ as an argument, aliased, or stored. `*Runtime.runMain` references outside
 executable edges are not EFF400 findings: their ownership is the `process-main`
 contract of EFF401. Runner identity follows import bindings, `const` aliases and
 relative re-exports (`export { x as y } from`, `export * as N from`); runners
-reached through dynamic `import()` namespaces are not visible.
+reached through dynamic `import()` namespaces are not visible. Identity does not
+depend on the import form: `import { ManagedRuntime } from "effect"`, an aliased
+named import, `import * as E from "effect"` (`E.ManagedRuntime.make`),
+`import * as ManagedRuntime from "effect/ManagedRuntime"`, `import { make } from
+"effect/ManagedRuntime"`, destructured aliases and relative barrels all name the
+same export (an Effect package's `<Module>` subpath is its barrel's `<Module>`
+namespace).
 
 ### EFF401 edge-execution-contract-mismatch
 
@@ -513,7 +574,7 @@ argument of a call or `new` (`p.pipe(NodeRuntime.runMain)`); assigning or
 exporting a runner is not execution. `process-main` requires exactly one exact
 imported runtime runner (`@effect/platform-node`, `-node-shared`, `-bun`,
 `-browser`) at module scope and owns no `Effect.run*` calls. `host-callback` proves each exact
-named host import and callback position. `tanstack-server-fn` proves the exact
+host export (reached through a named, aliased or namespace import) and callback position. `tanstack-server-fn` proves the exact
 `@tanstack/react-start` `createServerFn(...).handler(callback)` builder chain.
 `tanstack-file-route` proves the exact `@tanstack/react-router`
 `createFileRoute(...)({ server: { handlers } })` structure and direct HTTP
@@ -609,7 +670,14 @@ workspace root or matches its declared `pnpm-workspace.yaml` package globs.
 ## LSP Rules
 
 `EFF500`-`EFF503` are emitted only from the major-matched Effect diagnostics provider; the scanner
-does not reimplement Effect typeflow.
+does not reimplement Effect typeflow. A rule names the provider diagnostics it reports in
+`scanner.upstream` (rules.json). The strict pass runs the provider's own command,
+`effect-tsgo diagnostics --project <tsconfig> --format json --lspconfig <config>`, with a configuration
+derived from those names, for every tsconfig that owns a scanned file: what the gate proves does not
+depend on the project's editor settings (a project that turned `floatingEffect` off, or has no plugin
+entry, still gets EFF500), and nothing is written into the target. A source rule with upstream names
+(EFF024: `extendsNativeError`) reports the union of its syntax and provider findings, one per line,
+in the rule's own file scope. Files outside every tsconfig get no provider diagnostics.
 
 ### EFF504 typescript-compile-error
 
@@ -750,10 +818,22 @@ lockfile content, repo-relative program paths, and program file content. It must
 not use mtime as a cache correctness input. Cache provenance is scanner
 provenance: it can affect `full.sha256`, but it must not affect `input.sha256`.
 
-The diagnostics mapping proof guards rename drift for diagnostics the scanner maps into
-EFF500-EFF503. It does not claim full coverage of every diagnostic currently
-emitted by the selected provider; unmapped diagnostics are signal candidates
-for future rule graduation, not current scanner failures.
+The upstream-name proof (`scripts/check-registry.ts`) reads the verified provider's own schema and
+fails when a `scanner.upstream` name is not one of its diagnostics (rename drift, or a name copied from
+an older provider). It does not claim full coverage of every diagnostic the provider emits; unmapped
+diagnostics are candidates for future rule graduation, not current scanner failures.
+
+## Baseline
+
+`--write-baseline <file>` records the scan's findings; `--baseline <file>` gates against
+that record: recorded findings are reported as `baselined` (gate tier `tiers.baselined`,
+not blocking) and only the rest block. A finding is identified by rule, file and its line
+text with all whitespace removed (its instance message when it has no line text), counted
+per identity: reformatting and moved lines keep the identity, an edited line is a new
+finding. Recorded findings that no longer occur are reported as `stale`; rewrite the
+baseline to tighten it. Families in rules.json `baseline.excludedFamilies` (`infra`) are
+never recorded or admitted: they mean the scan itself is not trustworthy.
+`complianceHash` covers every finding, baselined or not.
 
 ## Suppression
 
@@ -787,10 +867,11 @@ Manifest path suppression requires owner and reason:
 paths, so one owner entry can cover a coherent adapter family such as
 `src/lib/**/*.test.ts`.
 
-Use `--fail-on-suppression-drift` to reject expired, orphaned, or ownerless
-suppressions. With it, an `eff-ignore` comment yields a finding on its own line when:
+An invalid `eff-ignore` comment is reported as EFF909 (never suppressible), once per
+comment. A comment without `reason="..."` does not suppress and is reported in every
+mode. Use `--fail-on-suppression-drift` to also reject expired or orphaned
+suppressions. With it, an `eff-ignore` comment yields an EFF909 finding on its own line when:
 
-- it has no `reason="..."`;
 - no finding of that rule remains on the line (orphan);
 - `expires="..."` is a past instant (`eff-ignore EFFxxx expired at <value>`), or is not a date at all
   (`eff-ignore expires is not a valid date: <value>`; an unparseable `expires` is never silently accepted).

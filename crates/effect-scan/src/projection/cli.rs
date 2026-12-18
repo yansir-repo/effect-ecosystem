@@ -9,24 +9,31 @@ pub const USAGE_EXIT_CODE: u8 = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputMode {
     Human,
+    /// Ordered actions with bounded examples (`projection::agent`).
+    Agent,
     GateJson,
     RawJson,
 }
 
-pub const USAGE: &str = "\
+pub const USAGE: &str = concat!(
+    "\
 usage: effect-scan [root] [flags]
 
   root                           directory to scan (default: current directory)
 
 flags:
   --strict                       compiler-backed pass (requires a manifest)
-  --manifest <file>              manifest path (default: <root>/effect-manifest.json)
-  --output <mode>                human | gate-json | raw-json (default: human on a TTY, else gate-json)
+  --manifest <file>              manifest path (default: <root>/",
+    manifest_name!(),
+    ")
+  --output <mode>                human | agent | gate-json | raw-json (default: human on a TTY, else gate-json)
+                                 agent: ordered next actions, size bounded by distinct rules, not occurrences
   --evidence <dir>               write the evidence bundle to <dir>
+  --baseline <file>              findings recorded in <file> are reported, not blocking (infra never)
+  --write-baseline <file>        record this scan's findings in <file>, then apply it
   --fail-on-suppression-drift    report expired, reason-less and orphan eff-ignore comments
   --profile                      include signals and profile in the raw result
   --timings                      include stage timings in the raw result
-  --list-implemented-rules       print the rule ids this build computes and exit
   --build-info                   print the embedded build provenance and exit
   --rules <file>                 TEST ONLY: replace the embedded rule contract; recorded in warnings
   -h, --help                     print this text and exit 0
@@ -36,10 +43,11 @@ exit codes:
   1   scan produced error findings
   2   scanner failure (unreadable root, invalid rule contract or manifest, internal panic)
   64  usage error (unknown flag, missing or repeated flag value, extra argument)
-";
+"
+);
 
-pub const VALUE_FLAGS: [&str; 4] = ["--evidence", "--manifest", "--output", "--rules"];
-pub const BOOL_FLAGS: [&str; 6] = ["--strict", "--fail-on-suppression-drift", "--profile", "--timings", "--list-implemented-rules", "--build-info"];
+pub const VALUE_FLAGS: [&str; 6] = ["--evidence", "--manifest", "--output", "--rules", "--baseline", "--write-baseline"];
+pub const BOOL_FLAGS: [&str; 5] = ["--strict", "--fail-on-suppression-drift", "--profile", "--timings", "--build-info"];
 
 /// The command line as data: one pass, so every token is a known flag, a flag value or the root.
 #[derive(Debug, Default)]
@@ -96,9 +104,10 @@ pub fn resolve_output_mode(output: Option<&str>, stdout_is_tty: bool) -> Result<
     match output {
         None => Ok(if stdout_is_tty { OutputMode::Human } else { OutputMode::GateJson }),
         Some("human") => Ok(OutputMode::Human),
+        Some("agent") => Ok(OutputMode::Agent),
         Some("gate-json") => Ok(OutputMode::GateJson),
         Some("raw-json") => Ok(OutputMode::RawJson),
-        Some(other) => Err(format!("invalid --output {other}; expected human, gate-json, or raw-json")),
+        Some(other) => Err(format!("invalid --output {other}; expected human, agent, gate-json, or raw-json")),
     }
 }
 
@@ -120,6 +129,7 @@ pub fn emit(mode: OutputMode, doc: &Map<String, Value>) {
         OutputMode::GateJson => println!("{}", stable_json(&doc["gateSummary"])),
         OutputMode::RawJson => println!("{}", serde_json::to_string_pretty(doc).expect("a JSON value always serialises")),
         OutputMode::Human => human(doc),
+        OutputMode::Agent => unreachable!("agent output is rendered from findings by projection::agent"),
     }
 }
 
@@ -146,7 +156,10 @@ fn human(doc: &Map<String, Value>) {
             None => println!("artifacts=not-written"),
         }
     }
-    let findings = doc["findings"].as_array().cloned().unwrap_or_default();
+    if let Some(b) = doc.get("baseline") {
+        println!("baseline {}: {} admitted, {} recorded no longer found", text(&b["path"]), text(&b["matched"]), text(&b["stale"]));
+    }
+    let findings: Vec<Value> = doc["findings"].as_array().cloned().unwrap_or_default().into_iter().filter(|f| f["baselined"] != json!(true)).collect();
     if findings.is_empty() {
         return;
     }
