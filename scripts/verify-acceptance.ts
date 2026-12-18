@@ -63,6 +63,9 @@ function writeFixture(root: string) {
     scripts: {
       postinstall: "effect-tsgo patch --typescript --typescript-package typescript"
     },
+    // platform-node accepts newer shared releases that import subpaths absent from
+    // the pinned Effect version. Keep the same release line as package-lock.json.
+    overrides: { "@effect/platform-node-shared": effectVersion },
     dependencies: {
       effect: effectVersion,
       "@effect/platform-node": effectVersion,
