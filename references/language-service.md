@@ -87,7 +87,7 @@ export const program = Effect.gen(function* () {
 })
 ```
 
-反例（可通过 TypeScript 编译，由 floatingEffect 诊断）：
+另一种反例可通过 TypeScript 编译，`Effect.retry(options)` 返回管道函数，`floatingEffect` 不会报告它。需审查重试是否真正应用到查询。
 
 ```ts fragment
 import { Effect } from "effect"
@@ -96,7 +96,7 @@ declare const fetch: () => Effect.Effect<string, Error>
 // Bug：retry 没接管道，未 apply 给 fetch
 const fetchUser = Effect.gen(function* () {
   const u = yield* fetch()
-  Effect.retry({ times: 3 }) // floating
+  Effect.retry({ times: 3 }) // 返回的函数未使用
   return u
 })
 ```
