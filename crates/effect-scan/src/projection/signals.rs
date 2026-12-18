@@ -35,8 +35,23 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     fetch_http_client_layer: Regex::new(r"(?-u:\b)FetchHttpClient\.layer(?-u:\b)").unwrap(),
 });
 
-const RESILIENCE_CALLS: [&str; 8] =
-    ["Effect.retry", "Effect.repeat", "Schedule.recurs", "Schedule.exponential", "Schedule.spaced", "Schedule.fixed", "Schedule.jittered", "Schedule.upTo"];
+const RESILIENCE_CALLS: &[&str] = &[
+    "Effect.retry", "Effect.retryOrElse", "Effect.repeat", "Effect.repeatOrElse",
+    "Effect.timeout", "Effect.timeoutOption", "Effect.timeoutOrElse", "Effect.onInterrupt",
+    "Effect.race", "Effect.raceFirst", "Effect.raceAll", "Effect.raceAllFirst",
+    "Fiber.interrupt", "Fiber.interruptAs", "Fiber.interruptAll", "Fiber.interruptAllAs",
+    "Stream.retry", "Stream.repeat", "Stream.timeout", "Stream.timeoutOrElse", "Stream.interruptWhen",
+    "HttpClient.retry", "HttpClient.retryTransient",
+    "Schedule.recurs", "Schedule.exponential", "Schedule.spaced", "Schedule.fixed", "Schedule.jittered", "Schedule.upTo",
+];
+const RESOURCE_CALLS: &[&str] = &[
+    "Effect.acquireRelease", "Effect.acquireUseRelease", "Effect.acquireDisposable", "Effect.addFinalizer",
+    "Effect.callback", "Effect.forkDetach", "Effect.forkScoped", "ManagedRuntime.make", "Scope.make", "Scope.close",
+];
+const CACHE_CALLS: &[&str] = &[
+    "Effect.cached", "Effect.cachedWithTTL", "Effect.cachedInvalidateWithTTL", "Cache.make", "Cache.makeWith",
+    "ScopedCache.make", "ScopedCache.makeWith", "Atom.family", "Atom.keepAlive", "Atom.setIdleTTL", "Atom.kvs", "AtomRegistry.make",
+];
 const PUBSUB_CONSTRUCTORS: [&str; 4] = ["PubSub.bounded", "PubSub.dropping", "PubSub.sliding", "PubSub.unbounded"];
 const DIRECT_PROVIDER_SDKS: [&str; 3] = ["openai", "@anthropic-ai/sdk", "@google/genai"];
 
@@ -146,10 +161,19 @@ pub fn build(root: &Path, manifest: Option<&Manifest>, files: &[SourceFile], fac
                 )?;
             }
         }
-        let resilience_calls: Vec<&String> = file_facts.calls.iter().filter(|c| RESILIENCE_CALLS.contains(&c.as_str())).collect();
+        let resilience_calls: Vec<&String> = file_facts.calls.iter().filter(|c| RESILIENCE_CALLS.contains(&c.strip_prefix("http.").unwrap_or(c))).collect();
         let schedule_members: Vec<&String> = file_facts.members.iter().filter(|m| m.starts_with("Schedule.")).collect();
         if !resilience_calls.is_empty() || !schedule_members.is_empty() {
             out.emit("resilience-boundary-file", vec![("file", json!(file.relative)), ("facts", json!({ "calls": strings(resilience_calls), "scheduleMembers": strings(schedule_members) }))])?;
+        }
+        for (kind, names) in [("resource-lifetime-file", RESOURCE_CALLS), ("session-cache-file", CACHE_CALLS)] {
+            let calls: Vec<_> = file_facts.calls.iter().filter(|c| {
+                // Barrel imports resolve to e.g. reactivity.Atom.family. Preserve the observed name in facts.
+                names.contains(&c.strip_prefix("reactivity.").unwrap_or(c))
+            }).collect();
+            if !calls.is_empty() {
+                out.emit(kind, vec![("file", json!(file.relative)), ("facts", json!({ "calls": strings(calls) }))])?;
+            }
         }
         let pubsub_calls: Vec<&String> = file_facts.calls.iter().filter(|c| c.starts_with("PubSub.")).collect();
         if !pubsub_calls.is_empty() {

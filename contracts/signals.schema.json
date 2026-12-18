@@ -241,7 +241,7 @@
         "file"
       ],
       "skill_ref": "references/scheduling.md §Jitter 与韧性边界",
-      "agent_action": "Read the retry/repeat boundary and decide whether jitter belongs at this runtime pressure boundary.",
+      "agent_action": "Check jitter and replay safety. For external writes, verify stable keys and same-key lookup after interruption or timeout. Local cancellation alone leaves the remote outcome unknown.",
       "factsSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -259,6 +259,56 @@
           },
           "scheduleMembers": {
             "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "kind": "resource-lifetime-file",
+      "requiredTopLevel": [
+        "file"
+      ],
+      "skill_ref": "references/resource-management.md §资源归属与释放",
+      "agent_action": "Trace the owner and release path on success, failure and interruption. Check detached work and callback cleanup.",
+      "factsSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "calls"
+        ],
+        "properties": {
+          "calls": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "kind": "session-cache-file",
+      "requiredTopLevel": [
+        "file"
+      ],
+      "skill_ref": "references/effect-atom.md §会话与缓存",
+      "agent_action": "Separate public data from session data. Check registry ownership, invalidation and late completions after identity changes.",
+      "factsSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "calls"
+        ],
+        "properties": {
+          "calls": {
+            "type": "array",
+            "minItems": 1,
             "items": {
               "type": "string",
               "minLength": 1

@@ -1,0 +1,33 @@
+{
+  "description": "Detached work may outlive the caller, which may have stopped waiting.",
+  "suites": [
+    "atomic-signals",
+    "signals-no-semantic-verdicts"
+  ],
+  "profile": true,
+  "expectExit": 0,
+  "expectRules": [],
+  "expectSignalCount": 2,
+  "expectRequiredReferences": [
+    "references/resource-management.md §资源归属与释放",
+    "references/scheduling.md §Jitter 与韧性边界"
+  ],
+  "expectSignalFacts": [
+    {
+      "kind": "resource-lifetime-file",
+      "facts": {
+        "calls": [
+          "Effect.forkDetach"
+        ]
+      }
+    },
+    {
+      "kind": "resilience-boundary-file",
+      "facts": {
+        "calls": [
+          "Effect.onInterrupt"
+        ]
+      }
+    }
+  ]
+}

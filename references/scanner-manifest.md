@@ -685,6 +685,19 @@ whose only layers are non-telemetry (`FetchHttpClient.layer`, ...) emits no sign
 Reports retry/repeat calls, Schedule members, and no semantic judgment about
 whether jitter is required.
 
+Retry, repeat, timeout, race and interruption are also prompts to review external writes.
+Calls in one file need not affect the same operation.
+
+### Signal: resource-lifetime-file
+
+Reports acquisition, finalizer, callback, scope, runtime and fork calls. Call presence
+does not establish a leak or prove that a finalizer covers a given resource.
+
+### Signal: session-cache-file
+
+Reports cache constructors, memoization and Atom retention or registry calls. These
+file-level facts cannot determine whether the stored data is identity-dependent.
+
 ### Signal: pubsub-ordering-file
 
 Reports PubSub calls and constructors. Subscriber ordering is reviewed by the

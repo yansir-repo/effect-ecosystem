@@ -1,0 +1,24 @@
+{
+  "description": "A scoped release is evidence for review, not a leak.",
+  "suites": [
+    "atomic-signals",
+    "signals-no-semantic-verdicts"
+  ],
+  "profile": true,
+  "expectExit": 0,
+  "expectRules": [],
+  "expectSignalCount": 1,
+  "expectRequiredReferences": [
+    "references/resource-management.md §资源归属与释放"
+  ],
+  "expectSignalFacts": [
+    {
+      "kind": "resource-lifetime-file",
+      "facts": {
+        "calls": [
+          "Effect.acquireRelease"
+        ]
+      }
+    }
+  ]
+}

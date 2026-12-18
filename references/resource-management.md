@@ -360,6 +360,10 @@ export const RepoAndDb: Layer.Layer<Repo | Db> = Layer.effect(
 
 依赖图 = 树。叶子是 `Config` / `Logger`，根是 `Server` / `Main`。`provide` 满足依赖、`provideMerge` 满足并继续暴露。
 
+## 资源归属与释放
+
+从获取点追踪到拥有它的 Scope。用 `Effect.acquireRelease` 在成功获取后注册释放，让作用域覆盖最后一次使用。检查部分初始化失败、正常完成、异常和中断时每个已获取资源恰好释放一次。独立创建的 Scope 或 ManagedRuntime 需要明确的关闭方。回调桥要注销订阅并处理迟到通知，优先让子任务跟随 Scope，脱离作用域的任务须单独管理停止与等待。用测试替身记录获取、取消、释放的顺序和次数。释放本地连接不能证明远端已撤销写入。
+
 ## 11. 禁忌
 
 - 严禁裸 `try { ... } finally { cleanup() }` — 用 `acquireRelease`。

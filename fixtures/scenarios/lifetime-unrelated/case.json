@@ -1,0 +1,13 @@
+{
+  "description": "No calls through Effect imports.",
+  "suites": [
+    "atomic-signals",
+    "signals-no-semantic-verdicts"
+  ],
+  "profile": true,
+  "expectExit": 0,
+  "expectRules": [],
+  "expectSignalCount": 0,
+  "expectRequiredReferences": [],
+  "expectSignalFacts": []
+}

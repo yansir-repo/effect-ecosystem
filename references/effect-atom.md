@@ -302,6 +302,10 @@ function renderFailure(failure: AsyncResult.Failure<string, NotFound>) {
 }
 ```
 
+## 会话与缓存
+
+公共字典可全局复用。用户资料、权限和请求结果要按租户、用户和会话代次隔离，核对 family 键、Registry、Layer 缓存和持久化存储。不要把敏感值写到共享持久化键。会话结束时停止订阅、释放旧 Registry 和资源，清除私有缓存。TTL 不能替代会话切换时的清理。测试 A 退出、B 登录后 A 的结果才返回，提交前校验代次，B 不应读到 A 的结果。外部写入的查回责任交给独立的持久化操作记录。
+
 ## 12. 禁忌
 
 - 严禁在组件里 `useState` + `useEffect` 自己拉数据 — 这正是 atom 要替换的反模式。

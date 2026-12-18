@@ -1,0 +1,25 @@
+{
+  "description": "Shared user data keyed only by document ID needs isolation.",
+  "suites": [
+    "atomic-signals",
+    "signals-no-semantic-verdicts"
+  ],
+  "profile": true,
+  "expectExit": 0,
+  "expectRules": [],
+  "expectSignalCount": 1,
+  "expectRequiredReferences": [
+    "references/effect-atom.md §会话与缓存"
+  ],
+  "expectSignalFacts": [
+    {
+      "kind": "session-cache-file",
+      "facts": {
+        "calls": [
+          "reactivity.Atom.family",
+          "reactivity.Atom.keepAlive"
+        ]
+      }
+    }
+  ]
+}

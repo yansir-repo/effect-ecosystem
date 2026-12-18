@@ -1,0 +1,25 @@
+{
+  "description": "After timeout, only retry the idempotent lookup using the original key.",
+  "suites": [
+    "atomic-signals",
+    "signals-no-semantic-verdicts"
+  ],
+  "profile": true,
+  "expectExit": 0,
+  "expectRules": [],
+  "expectSignalCount": 1,
+  "expectRequiredReferences": [
+    "references/scheduling.md §Jitter 与韧性边界"
+  ],
+  "expectSignalFacts": [
+    {
+      "kind": "resilience-boundary-file",
+      "facts": {
+        "calls": [
+          "Effect.retry",
+          "Effect.timeout"
+        ]
+      }
+    }
+  ]
+}

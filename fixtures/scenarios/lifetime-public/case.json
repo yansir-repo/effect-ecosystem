@@ -1,0 +1,24 @@
+{
+  "description": "Public currency names are safe to share.",
+  "suites": [
+    "atomic-signals",
+    "signals-no-semantic-verdicts"
+  ],
+  "profile": true,
+  "expectExit": 0,
+  "expectRules": [],
+  "expectSignalCount": 1,
+  "expectRequiredReferences": [
+    "references/effect-atom.md §会话与缓存"
+  ],
+  "expectSignalFacts": [
+    {
+      "kind": "session-cache-file",
+      "facts": {
+        "calls": [
+          "Atom.family"
+        ]
+      }
+    }
+  ]
+}
