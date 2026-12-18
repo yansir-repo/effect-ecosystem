@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Every ts/typescript/tsx code block in references/**/*.md is compiled against the installed
-// packages in one batch. A block that cannot compile (an intentional anti-pattern) must say so
-// in its fence: ```ts nocheck. Everything else is a claim about the real API and must hold.
+// packages in one batch. Fragments also compile, with ambient dependencies. Negative
+// examples must put @ts-expect-error directly above each expected failure (TS2578 if stale).
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, mkdirSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, relative, resolve } from "node:path"
@@ -19,13 +19,18 @@ export function extractBlocks(docPath: string): Block[] {
   for (let index = 0; index < lines.length; index++) {
     const open = lines[index].match(/^```(typescript|ts|tsx)((?:\s+\S+)*)\s*$/)
     if (!open) continue
-    const flags = open[2].trim().split(/\s+/).filter(Boolean)
+    const mode = open[2].trim()
     const body: string[] = []
     let end = index + 1
     while (end < lines.length && !lines[end].startsWith("```")) body.push(lines[end++])
-    if (!flags.includes("nocheck")) {
-      blocks.push({ doc, startLine: index + 2, code: body.join("\n"), ext: open[1] === "tsx" ? "tsx" : "ts", id: `b${blocks.length}` })
+    const code = body.join("\n")
+    if (!["", "fragment", "negative"].includes(mode) || end === lines.length || !code.trim()) {
+      throw new Error(`${doc}:${index + 1} invalid TypeScript fence`)
     }
+    if (/@ts-(ignore|nocheck)/.test(code) || (mode === "negative") !== code.includes("@ts-expect-error")) {
+      throw new Error(`${doc}:${index + 1} use @ts-expect-error only inside a negative example`)
+    }
+    blocks.push({ doc, startLine: index + 2, code, ext: open[1] === "tsx" ? "tsx" : "ts", id: `b${blocks.length}` })
     index = end
   }
   return blocks
@@ -41,6 +46,12 @@ function markdownFiles(dir: string): string[] {
 // `--only references/foo.md` limits the run to the given docs (authoring loop).
 const only = process.argv.slice(2).flatMap((arg, i, all) => (all[i - 1] === "--only" ? [resolve(root, arg)] : []))
 
+for (const name of ["typescript", "effect", "@effect/atom-react"]) {
+  const installed = JSON.parse(readFileSync(resolve(root, "node_modules", name, "package.json"), "utf8")).version
+  const locked = JSON.parse(readFileSync(resolve(root, "package-lock.json"), "utf8")).packages[`node_modules/${name}`].version
+  if (installed !== locked) throw new Error(`${name}: expected ${locked}, installed ${installed}`)
+}
+
 const work = mkdtempSync(resolve(tmpdir(), "effect-references-"))
 try {
   const files = new Map<string, Block>()
@@ -53,6 +64,7 @@ try {
       files.set(path, block)
     }
   }
+  if (!files.size) throw new Error("no TypeScript examples found")
   symlinkSync(resolve(root, "node_modules"), resolve(work, "node_modules"), "dir")
   const failures: string[] = []
   const pending = new Set(files.keys())
@@ -69,6 +81,9 @@ try {
     const result = spawnSync(process.execPath, [resolve(root, "node_modules/typescript/bin/tsc"), "--noEmit", "--pretty", "false", "-p", resolve(work, "tsconfig.json")], {
       cwd: work, encoding: "utf8", maxBuffer: 50_000_000,
     })
+    if (result.error) throw result.error
+    if (result.status === null) throw new Error(`reference compiler terminated: ${result.signal}`)
+    const previousFailures = failures.length
     const syntactic = new Set<string>()
     for (const line of `${result.stdout}\n${result.stderr}`.split("\n")) {
       const match = line.match(/^(.+?)\((\d+),\d+\): error (TS\d+): (.*)$/)
@@ -80,15 +95,17 @@ try {
       if (pass === 0 && syntactic.size > 0 && Number(match[3].slice(2)) >= 2000) continue
       failures.push(`${block.doc}:${block.startLine + Number(match[2]) - 1} ${match[3]}: ${match[4]}`)
     }
+    if (result.status !== 0 && failures.length === previousFailures) {
+      throw new Error(`reference compiler exited ${result.status}\n${result.stdout}\n${result.stderr}`)
+    }
     if (syntactic.size === 0) break
     for (const path of syntactic) pending.delete(path)
   }
   if (failures.length > 0) {
     for (const failure of failures) console.error(failure)
     console.error(`reference typecheck failed: ${failures.length} errors in ${new Set(failures.map((line) => line.split(":")[0])).size} docs`)
-    process.exit(1)
-  }
-  console.log(`reference typecheck ok (${files.size} blocks)`)
+    process.exitCode = 1
+  } else console.log(`reference typecheck ok (${files.size} blocks)`)
 } finally {
   rmSync(work, { recursive: true, force: true })
 }

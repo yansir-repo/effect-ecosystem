@@ -44,22 +44,32 @@ function CounterPair() {
 
 ```ts
 import { Effect, Schema } from "effect"
-import { HttpClient, HttpIncomingMessage } from "effect/http"
-import { Atom } from "effect/reactivity"
+import { FetchHttpClient, HttpClient, HttpIncomingMessage } from "effect/http"
+import { AsyncResult, Atom } from "effect/reactivity"
 
 const User = Schema.Struct({ id: Schema.String, name: Schema.String })
 
-// Atom<AsyncResult<User, HttpClientError | SchemaError>>
-export const userAtom = Atom.make(
+const runtime = Atom.runtime(FetchHttpClient.layer)
+export const userAtom = runtime.atom(
   Effect.gen(function*() {
     const client = yield* HttpClient.HttpClient
     const response = yield* client.get("/api/me")
     return yield* HttpIncomingMessage.schemaBodyJson(User)(response)
   }).pipe(Effect.withSpan("fetch.user.me"))
-)
+) satisfies Atom.Atom<AsyncResult.AsyncResult<typeof User.Type, unknown>>
 ```
 
-注意：裸 `Atom.make(effect)` 的环境只能是 `Scope | AtomRegistry`，`HttpClient` 这类服务必须来自 §6 的 `Atom.runtime(layer)`，上例仅展示形状，实际用 `runtime.atom(...)`。
+裸 `Atom.make(effect)` 的异步重载只提供 `Scope | AtomRegistry`。上例由 Layer 提供 HttpClient，并用 `satisfies` 检查结果，避免误选普通值重载。下例预期类型检查失败。
+
+```ts negative
+import { Effect } from "effect"
+import { HttpClient } from "effect/http"
+import { AsyncResult, Atom } from "effect/reactivity"
+
+const request = Effect.gen(function*() { return yield* HttpClient.HttpClient })
+// @ts-expect-error 未提供 HttpClient，不能得到异步结果
+const missing: Atom.Atom<AsyncResult.AsyncResult<HttpClient.HttpClient, unknown>> = Atom.make(request)
+```
 
 ```tsx
 import { useAtomValue } from "@effect/atom-react"

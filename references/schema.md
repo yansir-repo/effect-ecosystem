@@ -152,7 +152,7 @@ const handle = (e: typeof Event["Type"]) =>
 
 ## 7. Brand 类型 — 名义类型
 
-```ts
+```ts negative
 import { Schema } from "effect"
 
 const Email = Schema.String.pipe(

@@ -61,9 +61,12 @@ npx effect-tsgo patch --typescript-package typescript
 
 ## 4. Floating Effect — 最常见反模式
 
-反例（不参与编译）：
+反例（可通过 TypeScript 编译，由 floatingEffect 诊断）：
 
-```ts nocheck
+```ts fragment
+import { Effect } from "effect"
+declare const doWork: () => Effect.Effect<void>
+
 // Bug：log 永远不会执行
 const program = Effect.gen(function* () {
   Effect.log("starting") // floating
@@ -84,9 +87,12 @@ export const program = Effect.gen(function* () {
 })
 ```
 
-反例（不参与编译）：
+反例（可通过 TypeScript 编译，由 floatingEffect 诊断）：
 
-```ts nocheck
+```ts fragment
+import { Effect } from "effect"
+declare const fetch: () => Effect.Effect<string, Error>
+
 // Bug：retry 没接管道，未 apply 给 fetch
 const fetchUser = Effect.gen(function* () {
   const u = yield* fetch()
