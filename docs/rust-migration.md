@@ -442,7 +442,7 @@ modes; the tarball keeps `runtime/**/effect-scan` executable). Unpack with
 ### CI
 
 `.github/workflows/ci.yml` (runs on pull requests, pushes to `main` and manual dispatch; `permissions: contents: read`,
-no secrets, no tags, no commits): `build` matrix (macos-14, ubuntu-24.04, ubuntu-24.04-arm; rustup stable,
+no secrets, no tags, no commits): `build` matrix (macos-latest, ubuntu-24.04, ubuntu-24.04-arm; rustup stable,
 `make verify-offline`; glibc check on Linux; `make verify-online` on linux-x64; uploads `dist/platforms`) -> `skill`
 (collects the three binaries, `assemble-skill.mjs --require-all-platforms`, `check-skill-entry.mjs`, uploads the skill
 tarball). Artifacts are kept 30 days. `verify-skill-runtime.mjs` asserts the matrix matches `platforms.mjs`, that Linux builds

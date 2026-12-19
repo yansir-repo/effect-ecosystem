@@ -4,7 +4,7 @@
 // glibc). check-glibc.mjs fails a build that needs more.
 // Raising it drops hosts: do it deliberately, in the same change as the build that needs it.
 export const PLATFORMS = [
-  { key: "darwin-arm64", os: "darwin", cpu: "arm64", runner: "macos-14" },
+  { key: "darwin-arm64", os: "darwin", cpu: "arm64", runner: "macos-latest" },
   { key: "linux-x64", os: "linux", cpu: "x64", runner: "ubuntu-24.04", libc: "glibc", minGlibc: "2.39" },
   { key: "linux-arm64", os: "linux", cpu: "arm64", runner: "ubuntu-24.04-arm", libc: "glibc", minGlibc: "2.39" },
 ]
